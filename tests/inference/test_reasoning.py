@@ -127,7 +127,43 @@ def test_terra_reasoning_requires_explicit_omission(control, effort):
         )
 
 
-@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", None])
+def test_astra_effort_and_completion_budget(effort):
+    body = request(
+        SamplingParams(reasoning_effort=effort, temperature=None, top_p=None), "gpt-6-astra"
+    )
+    assert body["model"] == "gpt-6-astra"
+    assert body["max_completion_tokens"] == 2048
+    assert "max_tokens" not in body
+    assert "temperature" not in body and "top_p" not in body
+    if effort is None:
+        assert "reasoning_effort" not in body
+    else:
+        assert body["reasoning_effort"] == effort
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal"])
+def test_astra_efforts_outside_its_mapping_are_rejected_before_dispatch(effort):
+    """Astra always reasons, so it takes no "none"."""
+    with pytest.raises(ValueError, match="Unsupported gpt-6-astra reasoning_effort"):
+        request(
+            SamplingParams(reasoning_effort=effort, temperature=None, top_p=None), "gpt-6-astra"
+        )
+
+
+@pytest.mark.parametrize("control", [{"temperature": 0}, {"top_p": 1}, {"logprobs": True}])
+@pytest.mark.parametrize("effort", [None, "low", "max"])
+def test_astra_reasoning_requires_explicit_omission(control, effort):
+    with pytest.raises(ValueError):
+        request(
+            SamplingParams(
+                **({"temperature": None, "top_p": None, "reasoning_effort": effort} | control)
+            ),
+            "gpt-6-astra",
+        )
+
+
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra"])
 def test_openai_reasoning_models_answer_a_schema_after_reasoning(model):
     result = backend(model)
     result._max_concurrency = None

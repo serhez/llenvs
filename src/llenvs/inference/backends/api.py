@@ -44,11 +44,12 @@ from llenvs.inference.sampling import sampling_metadata, validate_extra, validat
 # checkpoint identity. Bump it when response acceptance semantics change.
 OPENROUTER_RESPONSE_PROTOCOL_VERSION = "require-termination-v1"
 # The reasoning efforts that OpenAI's reasoning models take through Chat Completions.
-# Sol always reasons, so it takes no "none".
+# Sol and Astra always reason, so they take no "none".
 OPENAI_REASONING_EFFORTS = {
     "gpt-6-luna": frozenset({"none", "low", "medium", "high", "xhigh"}),
     "gpt-6.1-sol": frozenset({"low", "medium", "high", "xhigh"}),
     "gpt-6.1-terra": frozenset({"none", "low", "medium", "high", "xhigh", "max"}),
+    "gpt-6-astra": frozenset({"low", "medium", "high", "xhigh", "max"}),
 }
 # The modes of the Responses API's ``reasoning.context``: whether a request's
 # reasoning sees the reasoning of earlier turns sent back as items.
