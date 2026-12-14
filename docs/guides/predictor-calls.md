@@ -552,6 +552,32 @@ Nonsemantic callbacks and transport clients are excluded from private request
 identity. Custom policy callables, such as supplied logits processors, cannot
 establish stable identity and are rejected by persistence before dispatch.
 
+### Reading another run's calls
+
+`StoredCalls.open(root, fingerprint)` reads a run without owning it, so that a
+caller can reuse a call that another run made, such as one named by a result's
+`run_fingerprint` and `call_key`. `root` is a store's root as `CallStore.open`
+takes it, a folder or a `GCSJournal`. `call(key)` reads the call's record once
+and gives a `StoredCall`: the request the run recorded, the call's state in the
+run's journal, and its outcome as a replay in that run gives it, with
+`"source": "store"`. A completed call holds its `result`, and a call that failed
+for good its restored `error`. Every other state holds no outcome: `"started"`
+and `"pending"` mark an unknown one, and `"received"` a receipt that only the
+run's owner parses. A key the run lacks raises `KeyError`. A fingerprint or key
+that is not a SHA-256 digest in lowercase hexadecimal raises `ValueError` before
+any storage is read. Records are checked as lazy validation checks them, and a
+record or object that fails its checks raises `CheckpointCorruptionError`.
+Nothing is written or sent, and a run that another process owns stays owned.
+
+```python
+from llenvs.inference.persistence import StoredCalls
+
+with StoredCalls.open(root, fingerprint) as stored:
+    found = stored.call(key)
+if found.state == "completed":
+    result = found.result
+```
+
 ### Completion and recovery boundaries
 
 The default `checkpoint_granularity="request"` requires individual completion

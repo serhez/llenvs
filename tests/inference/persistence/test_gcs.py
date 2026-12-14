@@ -675,3 +675,13 @@ sys.stdin.read()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("header", [b"[]", b"null", b'"sha256"', b"{}", b"not json"], ids=str)
+def test_a_malformed_object_header_is_a_value_error(header):
+    """Readers report a damaged object as ``ValueError``, never as a missing
+    key or a type error."""
+    from llenvs.inference.persistence.storage.gcs import _checked_payload
+
+    with pytest.raises(ValueError, match="malformed|Expecting|JSON"):
+        _checked_payload(header + b"\npayload", "calls/x.json")

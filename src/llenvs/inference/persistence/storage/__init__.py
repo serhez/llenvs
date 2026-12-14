@@ -35,6 +35,19 @@ class RunStorage(Protocol):
     def close(self) -> None: ...
 
 
+class RunReader(Protocol):
+    """A run's durable bytes read without owning the run."""
+
+    location: str
+
+    def read(self, name: str) -> bytes | None: ...
+
+
 @runtime_checkable
 class Journal(Protocol):
     def acquire(self, fingerprint: str) -> RunStorage: ...
+
+
+# A journal whose runs ``StoredCalls`` reads also has
+# ``reader(fingerprint) -> RunReader``; it is not part of ``Journal``, so that
+# journals written before it still open stores.

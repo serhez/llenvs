@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import pickle
+import re
 import threading
 import uuid
 from collections import OrderedDict
@@ -21,7 +22,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from llenvs.inference.decisions.protocol import DecisionRequest
 from llenvs.inference.protocol import (
@@ -168,6 +169,60 @@ class _MissingRecordError(KeyError):
     """Storage confirmed absence, rather than an error decoding retained bytes."""
 
 
+_STATES = {"reserved", "started", "received", "completed", "failed", "pending", "phased"}
+
+
+def _record_path(key: str) -> str:
+    return f"calls/{key[:2]}/{key}.pkl"
+
+
+def _checked_record(data: bytes, path: str, fingerprint: str) -> dict:
+    """A call's record decoded from its retained bytes, after the checks every
+    reader applies: its key, run, shard and request identity, its state, and a
+    completed result's form."""
+    record = _decode_pickle(data)
+    if record["key"] != PurePosixPath(path).stem or record["run"] != fingerprint:
+        raise ValueError("record identity mismatch")
+    if path != _record_path(record["key"]):
+        raise ValueError("record shard mismatch")
+    if _fingerprint(record["request"]) != record["key"]:
+        raise ValueError("request identity mismatch")
+    if record["state"] not in _STATES:
+        raise ValueError("invalid journal state")
+    if record["state"] == "completed":
+        _validate_result(record["result"])
+    return record
+
+
+def _with_provenance(outcome: Any, provenance: Mapping[str, Any]) -> Any:
+    """Detach invocation provenance without changing the retained outcome."""
+    result = copy.deepcopy(outcome)
+    target = getattr(result, "result", result)
+    target.metadata["persistence"] = dict(provenance)
+    return result
+
+
+def _error_with_provenance(error: BaseException, provenance: Mapping[str, Any]):
+    """Keep native exception semantics and detach per-invocation metadata."""
+    try:
+        result = copy.copy(error)
+    except TypeError:
+        # SDK exceptions often require keyword-only response/request objects.
+        # Bypass __init__; keep those objects without copying live clients.
+        result = BaseException.__new__(type(error), *error.args)
+        result.__dict__.update(vars(error))
+    result.args = error.args
+    result.__traceback__ = error.__traceback__
+    result.__cause__ = error.__cause__
+    result.__context__ = error.__context__
+    result.__suppress_context__ = error.__suppress_context__
+    result.metadata = {
+        **getattr(error, "metadata", {}),
+        "persistence": dict(provenance),
+    }
+    return result
+
+
 class _RecordIndex(MutableMapping):
     """Keep active reservations and a bounded cache; completed draws live on disk."""
 
@@ -177,7 +232,7 @@ class _RecordIndex(MutableMapping):
         self.cache = OrderedDict()
 
     def path(self, key):
-        return f"calls/{key[:2]}/{key}.pkl"
+        return _record_path(key)
 
     def __getitem__(self, key):
         with self.store._key_lock(key):
@@ -431,26 +486,7 @@ class CallStore:
         data = self._storage.read(path)
         if data is None:
             raise _MissingRecordError(path)
-        record = _decode_pickle(data)
-        if record["key"] != PurePosixPath(path).stem or record["run"] != self.fingerprint:
-            raise ValueError("record identity mismatch")
-        if path != self._records.path(record["key"]):
-            raise ValueError("record shard mismatch")
-        if _fingerprint(record["request"]) != record["key"]:
-            raise ValueError("request identity mismatch")
-        if record["state"] not in {
-            "reserved",
-            "started",
-            "received",
-            "completed",
-            "failed",
-            "pending",
-            "phased",
-        }:
-            raise ValueError("invalid journal state")
-        if record["state"] == "completed":
-            _validate_result(record["result"])
-        return record
+        return _checked_record(data, path, self.fingerprint)
 
     def _check(self):
         if self._closed:
@@ -626,11 +662,7 @@ class CallStore:
         return "store" if future.done() else "shared"
 
     def _result(self, outcome, provenance):
-        """Detach invocation provenance without changing the retained outcome."""
-        result = copy.deepcopy(outcome)
-        target = getattr(result, "result", result)
-        target.metadata["persistence"] = dict(provenance)
-        return result
+        return _with_provenance(outcome, provenance)
 
     def _provenance(self, key, source):
         previous_attempts = len(self._records[key]["attempts"])
@@ -642,24 +674,7 @@ class CallStore:
         }
 
     def _error(self, error, provenance):
-        """Keep native exception semantics and detach per-invocation metadata."""
-        try:
-            result = copy.copy(error)
-        except TypeError:
-            # SDK exceptions often require keyword-only response/request objects.
-            # Bypass __init__; keep those objects without copying live clients.
-            result = BaseException.__new__(type(error), *error.args)
-            result.__dict__.update(vars(error))
-        result.args = error.args
-        result.__traceback__ = error.__traceback__
-        result.__cause__ = error.__cause__
-        result.__context__ = error.__context__
-        result.__suppress_context__ = error.__suppress_context__
-        result.metadata = {
-            **getattr(error, "metadata", {}),
-            "persistence": dict(provenance),
-        }
-        return result
+        return _error_with_provenance(error, provenance)
 
     def write_journal(self, journal: dict):
         """Commit a submission manifest, including exact upload and output bytes."""
@@ -936,6 +951,135 @@ class _Observer:
             )
         finally:
             self.store._write_slots.release()
+
+
+class StoredCall(NamedTuple):
+    """A call as a run of a call store records it (``StoredCalls.call``).
+
+    Attributes:
+        request: The request the run recorded.
+        state: The call's state in the run's journal. Only ``"completed"`` and
+            ``"failed"`` hold an outcome; ``"started"`` and ``"pending"`` hold
+            an unknown one, and ``"received"`` a receipt that only the run's
+            owner parses.
+        result: A completed call's result, as a replay in the run gives it,
+            with ``"source": "store"`` in its provenance; else ``None``.
+        error: A failed call's restored error, with the same provenance; else
+            ``None``.
+    """
+
+    request: dict
+    state: str
+    result: Any
+    error: BaseException | None
+
+
+class StoredCalls:
+    """A run of a call store read without owning it, to replay its calls
+    elsewhere (``call``).
+
+    Nothing is written and nothing is sent, so a run is read while another
+    process owns it, and its owner keeps it. Records are checked as the run's
+    own store checks them when it reads them lazily.
+    """
+
+    @classmethod
+    def open(cls, root: str | Path | Journal, fingerprint: str) -> StoredCalls:
+        """The run ``fingerprint`` under ``root``, a store's root as
+        ``CallStore.open`` takes it.
+
+        Raises:
+            ValueError: A fingerprint that is not a run's, checked before any
+                storage is read.
+            FileNotFoundError: No run with that fingerprint.
+            CheckpointCorruptionError: A manifest of another run, or one that
+                fails its checksum.
+        """
+        from .storage.filesystem import FilesystemJournal
+
+        _check_identifier(fingerprint, "run fingerprint")
+        journal = root if isinstance(root, Journal) else FilesystemJournal(Path(root))
+        if not hasattr(journal, "reader"):
+            raise TypeError(f"{type(journal).__name__} cannot read a run without owning it")
+        reader = journal.reader(fingerprint)
+        data = _read_checked(reader, "manifest.json")
+        if data is None:
+            raise FileNotFoundError(f"No call store run {fingerprint} at {reader.location}")
+        try:
+            manifest = json.loads(data)
+            if manifest["schema"] != 1 or manifest["fingerprint"] != fingerprint:
+                raise ValueError("manifest identity mismatch")
+        except Exception as exc:
+            raise CheckpointCorruptionError(f"Invalid call store {reader.location}: {exc}") from exc
+        return cls(fingerprint, reader)
+
+    def __init__(self, fingerprint: str, reader) -> None:
+        self.fingerprint = fingerprint
+        self._reader = reader
+
+    def call(self, key: str) -> StoredCall:
+        """The call ``key``, read once from its record.
+
+        Raises:
+            ValueError: A key that is not a call's, checked before any storage
+                is read.
+            KeyError: The run lacks the key.
+            CheckpointCorruptionError: A record that fails its checks or its
+                checksum.
+        """
+        _check_identifier(key, "call key")
+        path = _record_path(key)
+        data = _read_checked(self._reader, path)
+        if data is None:
+            raise KeyError(key)
+        try:
+            record = _checked_record(data, path, self.fingerprint)
+            provenance = {
+                "run_fingerprint": self.fingerprint,
+                "call_key": key,
+                "source": "store",
+                "previous_attempts": len(record["attempts"]),
+            }
+            state, result, error = record["state"], None, None
+            if state == "completed":
+                result = _with_provenance(record["result"], provenance)
+            elif state == "failed":
+                error = _error_with_provenance(restore_backend_error(record["error"]), provenance)
+            request = copy.deepcopy(record["request"])
+        except Exception as exc:
+            # A field missing from a record present is corruption, never absence.
+            raise CheckpointCorruptionError(f"Invalid retained call {key}") from exc
+        return StoredCall(request, state, result, error)
+
+    def close(self) -> None:
+        """Nothing is held; kept for symmetry with ``CallStore``."""
+
+    def __enter__(self) -> StoredCalls:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+def _check_identifier(value: str, what: str) -> None:
+    """Refuse a value that is not a SHA-256 digest in lowercase hexadecimal,
+    as every run fingerprint and call key is, so that it never selects a path
+    outside its run."""
+    if not isinstance(value, str) or _IDENTIFIER.fullmatch(value) is None:
+        raise ValueError(f"not a {what}: {value!r}")
+
+
+def _read_checked(reader, name: str) -> bytes | None:
+    """A reader's bytes, with a malformed object as corruption: GCS readers
+    raise ``ValueError`` for a malformed header or a failed checksum. A missing
+    object reads as ``None``."""
+    try:
+        return reader.read(name)
+    except ValueError as exc:
+        raise CheckpointCorruptionError(f"Invalid {name} at {reader.location}: {exc!r}") from exc
+
+
+_IDENTIFIER = re.compile(r"[0-9a-f]{64}")
 
 
 class PersistentBackend:

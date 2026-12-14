@@ -47,6 +47,22 @@ class FilesystemJournal:
             raise CheckpointInUseError(f"Run {fingerprint} is already open") from exc
         return _FilesystemRun(self.root / fingerprint, handle)
 
+    def reader(self, fingerprint):
+        """The run's files, read without its lock."""
+        return _FilesystemReader(self.root / fingerprint)
+
+
+class _FilesystemReader:
+    def __init__(self, run_dir):
+        self.run_dir = run_dir
+        self.location = str(run_dir)
+
+    def read(self, name):
+        try:
+            return (self.run_dir / name).read_bytes()
+        except FileNotFoundError:
+            return None
+
 
 class _FilesystemRun:
     max_concurrency = 1

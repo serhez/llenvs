@@ -6,6 +6,8 @@ from .store import (
     CheckpointError,
     CheckpointInUseError,
     PersistentBackend,
+    StoredCall,
+    StoredCalls,
     UnknownOutcomeError,
 )
 
@@ -15,5 +17,7 @@ __all__ = [
     "CheckpointCorruptionError",
     "CheckpointInUseError",
     "PersistentBackend",
+    "StoredCall",
+    "StoredCalls",
     "UnknownOutcomeError",
 ]

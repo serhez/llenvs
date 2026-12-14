@@ -382,6 +382,33 @@ class GCSJournal:
             raise CheckpointInUseError(f"Run {fingerprint} was acquired by another owner") from exc
         return _GCSRun(self, fingerprint, state, generation)
 
+    def reader(self, fingerprint):
+        """The run's objects, read without taking or checking ownership."""
+        return _GCSReader(self, fingerprint)
+
+
+def _checked_payload(data, name):
+    """An object's payload; a malformed header or a failed checksum raises
+    ``ValueError``."""
+    header, payload = data.split(b"\n", 1)
+    header = json.loads(header)
+    if not isinstance(header, dict) or "sha256" not in header:
+        raise ValueError(f"GCS object header malformed: {name}")
+    if header["sha256"] != hashlib.sha256(payload).hexdigest():
+        raise ValueError(f"GCS object checksum mismatch: {name}")
+    return payload
+
+
+class _GCSReader:
+    def __init__(self, journal, fingerprint):
+        self.prefix = f"{journal.prefix}/{fingerprint}/"
+        self.location = f"gs://{journal.bucket}/{self.prefix}"
+        self._objects = journal._objects
+
+    def read(self, name):
+        data, _ = self._objects.read(self.prefix + name)
+        return None if data is None else _checked_payload(data, name)
+
 
 class _GCSRun:
     run_dir = None
@@ -427,12 +454,7 @@ class _GCSRun:
 
     def read(self, name):
         data, _ = self._objects.read(self.prefix + name)
-        if data is None:
-            return None
-        header, payload = data.split(b"\n", 1)
-        if json.loads(header)["sha256"] != hashlib.sha256(payload).hexdigest():
-            raise ValueError(f"GCS object checksum mismatch: {name}")
-        return payload
+        return None if data is None else _checked_payload(data, name)
 
     def pin(self, name):
         self._objects.pin(self.prefix + name)
